@@ -229,16 +229,35 @@ Feature Notes
     if unset, fall back to the event.
 * Origin and magnitude filter parameters are always applied to preferred origin
   resp. preferred magnitude
-* ``updatedafter`` request parameter not implemented: The last modification time
-  in |scname| is tracked on the object level. If a child of an object is updated
-  the update time is not propagated to all parents. In order to check if a
-  station was updated all children must be evaluated recursively. This operation
-  would be much too expensive.
+* ``updatedafter`` selects events of which the event, its preferred origin,
+  preferred magnitude or preferred focal mechanism was created or modified
+  after the specified time. Only these four objects are checked, which has the
+  following limitations:
+
+  * Changes to other objects, e.g., non-preferred origins, magnitudes and
+    focal mechanisms, moment tensors, arrivals or picks, are only detected if
+    they also change the modification time of the event. :ref:`scevent` updates it
+    if the preferred origin, magnitude or focal mechanism or the event type
+    changes. A client requesting all origins, magnitudes or focal mechanisms
+    may therefore miss changes to the non-preferred ones.
+  * Comments, e.g., operator comments, are not checked.
+  * Event descriptions have no modification time. An updated region name is
+    only detected together with a new preferred origin, an event name set by
+    an operator is not detected.
+  * Events without any creation or modification time on the event, its
+    preferred origin, preferred magnitude and preferred focal mechanism are
+    never selected.
 * Additional request parameters:
 
   * ``includepicks``: boolean, default: ``false``, works only in combination
     with ``includearrivals`` set to ``true``
   * ``includecomments``: boolean, default: ``true``
+  * ``includestationmagnitudes``: boolean, default: ``false``, adds the station
+    magnitudes of the exported origins, the station magnitude contributions of
+    the exported magnitudes and the amplitudes referenced by the station
+    magnitudes, with ``includearrivals`` set to ``true`` also the picks
+    referenced by the amplitudes, only available if ``hideStationMagnitudes``
+    is disabled (default: enabled)
   * ``formatted``: boolean, default: ``false``
 
 * Additional values of request parameters:

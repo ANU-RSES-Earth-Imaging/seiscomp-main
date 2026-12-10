@@ -10,11 +10,21 @@
 #     parameter is mapped to the agencyID.
 #   - origin and magnitude filter parameters are always applied to
 #     preferred origin resp. preferred magnitude
-#   - 'updateafter' request parameter not implemented
+#   - 'updatedafter' selects events of which the event itself, its preferred
+#     origin, preferred magnitude or preferred focal mechanism was created or
+#     modified after the given time. Changes to other objects, e.g.,
+#     non-preferred origins, magnitudes and focal mechanisms, moment tensors,
+#     comments or event descriptions, are only detected if they also change
+#     the modification time of the event.
 #   - additional request parameters:
 #     - includepicks:    boolean, default: true,
 #                        available only in combination with includearrivals=true
 #     - includecomments: boolean, default: false
+#     - includestationmagnitudes: boolean, default: false, adds the station
+#                        magnitudes of the exported origins, the magnitude
+#                        contributions and the referenced amplitudes, with
+#                        includearrivals=true also the picks of the amplitudes,
+#                        requires hideStationMagnitudes = false
 #     - formatted:       boolean, default: false
 #   - additional values of request parameters:
 #     - format
@@ -40,7 +50,7 @@ from . import utils
 
 DBMaxUInt = 18446744073709551615  # 2^64 - 1
 
-VERSION = "1.2.9"
+VERSION = "1.3.0"
 
 # Source(s) of the agencyID mapped to the FDSNWS 'contributor' property. The
 # value is controlled by the 'agencyIDPolicy' configuration parameter and used
@@ -87,13 +97,14 @@ class _EventRequestOptions(RequestOptions):
 
     PContributor = ["contributor"]
     PCatalog = ["catalog"]
-    PUpdateAfter = ["updateafter"]
+    PUpdateAfter = ["updatedafter"]
 
     # non standard parameters
     PPicks = ["includepicks", "picks"]
     PFM = ["includefocalmechanism", "focalmechanism", "fm"]
     PAllFMs = ["includeallfocalmechanisms", "allfocalmechanisms", "allfms"]
     PStaMTs = ["includestationmts", "stationmts", "stamts"]
+    PStaMags = ["includestationmagnitudes", "stationmagnitudes", "stamags"]
     PComments = ["includecomments", "comments"]
     PFormatted = ["formatted"]
 
@@ -134,6 +145,7 @@ class _EventRequestOptions(RequestOptions):
         + PFM
         + PAllFMs
         + PStaMTs
+        + PStaMags
         + PComments
         + PFormatted
     )
@@ -186,6 +198,7 @@ class _EventRequestOptions(RequestOptions):
         self.fm = None
         self.allFMs = None
         self.staMTs = None
+        self.staMags = None
 
     # ---------------------------------------------------------------------------
     def parse(self):
@@ -199,7 +212,7 @@ class _EventRequestOptions(RequestOptions):
         d.max = self.parseFloat(self.PMaxDepth)
         if d.min is not None and d.max is not None and d.min > d.max:
             raise ValueError(f"{self.PMinDepth[0]} exceeds {self.PMaxDepth[0]}")
-        if d.min is not None or d.max:
+        if d.min is not None or d.max is not None:
             self.depth = d
 
         # magnitude
@@ -243,6 +256,7 @@ class _EventRequestOptions(RequestOptions):
         self.fm = self.parseBool(self.PFM)
         self.allFMs = self.parseBool(self.PAllFMs)
         self.staMTs = self.parseBool(self.PStaMTs)
+        self.staMags = self.parseBool(self.PStaMags)
         self.comments = self.parseBool(self.PComments)
 
         # limit, offset, orderBy, updatedAfter
@@ -282,7 +296,7 @@ class _EventRequestOptions(RequestOptions):
         # eventID, MUST NOT be combined with above parameters
         if filterParams and self.eventIDs:
             raise ValueError(
-                f"invalid mixture of parameters, the parameter 'self.PEventID[0]' may "
+                f"invalid mixture of parameters, the parameter '{self.PEventID[0]}' may "
                 f"only be combined with: {self.PAllOrigins[0]}, {self.PAllMags[0]}, "
                 f"{self.PArrivals[0]}, {self.PPicks[0]}, {self.PFM[0]}, "
                 f"{self.PAllFMs[0]}, {self.PStaMTs[0]}, {self.PComments[0]}"
@@ -301,6 +315,7 @@ class FDSNEvent(BaseResource):
         self,
         hideAuthor=False,
         hideComments=False,
+        hideStationMagnitudes=True,
         evaluationMode=None,
         eventTypeWhitelist=None,
         eventTypeBlacklist=None,
@@ -311,6 +326,7 @@ class FDSNEvent(BaseResource):
 
         self._hideAuthor = hideAuthor
         self._hideComments = hideComments
+        self._hideStationMagnitudes = hideStationMagnitudes
         self._evaluationMode = evaluationMode
         self._eventTypeWhitelist = eventTypeWhitelist
         self._eventTypeBlacklist = eventTypeBlacklist
@@ -349,13 +365,12 @@ class FDSNEvent(BaseResource):
             msg = "catalog filter not supported"
             return self.renderErrorPage(req, http.BAD_REQUEST, msg, ro)
 
-        if ro.comments and self._hideComments:
-            msg = "including of comments not supported"
+        if ro.staMags and self._hideStationMagnitudes:
+            msg = "including of station magnitudes not supported"
             return self.renderErrorPage(req, http.BAD_REQUEST, msg, ro)
 
-        # updateafter not implemented
-        if ro.updatedAfter:
-            msg = "filtering based on update time not supported"
+        if ro.comments and self._hideComments:
+            msg = "including of comments not supported"
             return self.renderErrorPage(req, http.BAD_REQUEST, msg, ro)
 
         if self._formatList is not None and ro.format not in self._formatList:
@@ -444,6 +459,7 @@ class FDSNEvent(BaseResource):
             return False
 
         pickIDs = set()
+        amplitudeIDs = set()
         if ro.picks is None:
             ro.picks = True
 
@@ -551,11 +567,12 @@ class FDSNEvent(BaseResource):
                     if not self.checkObjects(req, objCount, maxObj):
                         return False
 
-            # find ID of origin containing preferred Magnitude
-            if e.preferredMagnitudeID():
-                obj = dbq.getObject(
-                    datamodel.Magnitude.TypeInfo(), e.preferredMagnitudeID()
-                )
+            # find IDs of origins containing the preferred magnitude and the
+            # moment magnitudes
+            for magID in sorted(magIDs):
+                if not magID:
+                    continue
+                obj = dbq.getObject(datamodel.Magnitude.TypeInfo(), magID)
                 m = datamodel.Magnitude.Cast(obj)
                 if m is not None:
                     oID = dbq.parentPublicID(m)
@@ -592,7 +609,6 @@ class FDSNEvent(BaseResource):
                         o.add(mag)
                     elif mag.publicID() in magIDs:
                         o.add(mag)
-                        dbIter.close()
 
                     if self._hideAuthor:
                         self._removeAuthor(mag)
@@ -604,8 +620,22 @@ class FDSNEvent(BaseResource):
                 if not self.checkObjects(req, objCount, maxObj):
                     return False
 
-                # TODO station magnitudes, amplitudes
-                # - added pick id for each pick referenced by amplitude
+                # station magnitudes and magnitude contributions
+                if ro.staMags:
+                    for iMag in range(o.magnitudeCount()):
+                        objCount += dbq.loadStationMagnitudeContributions(
+                            o.magnitude(iMag)
+                        )
+                    objCount += dbq.loadStationMagnitudes(o)
+                    for iStaMag in range(o.stationMagnitudeCount()):
+                        staMag = o.stationMagnitude(iStaMag)
+                        if self._hideAuthor:
+                            self._removeAuthor(staMag)
+                        if staMag.amplitudeID():
+                            amplitudeIDs.add(staMag.amplitudeID())
+
+                    if not self.checkObjects(req, objCount, maxObj):
+                        return False
 
                 # arrivals
                 if ro.arrivals:
@@ -619,6 +649,26 @@ class FDSNEvent(BaseResource):
                         for iArrival in range(o.arrivalCount()):
                             pickIDs.add(o.arrival(iArrival).pickID())
 
+                if not self.checkObjects(req, objCount, maxObj):
+                    return False
+
+        # amplitudes
+        if amplitudeIDs:
+            objCount += len(amplitudeIDs)
+            if not self.checkObjects(req, objCount, maxObj):
+                return False
+
+            for amplitudeID in sorted(amplitudeIDs):
+                obj = dbq.getObject(datamodel.Amplitude.TypeInfo(), amplitudeID)
+                amp = datamodel.Amplitude.Cast(obj)
+                if amp is not None:
+                    if self._hideAuthor:
+                        self._removeAuthor(amp)
+                    if ro.comments:
+                        objCount += self._loadComments(dbq, amp)
+                    if ro.arrivals and ro.picks and amp.pickID():
+                        pickIDs.add(amp.pickID())
+                    ep.add(amp)
                 if not self.checkObjects(req, objCount, maxObj):
                     return False
 
@@ -850,15 +900,25 @@ class FDSNEvent(BaseResource):
         if reqDist:  # Great circle distance calculated by Haversine formula
             c = ro.geo.bCircle
             q += (
-                ", DEGREES(ACOS("
+                ", DEGREES(2 * ASIN(SQRT("
+                "POWER(SIN(RADIANS(o.$latitude_value - ?) / 2), 2) + "
                 "COS(RADIANS(o.$latitude_value)) * COS(RADIANS(?)) * "
-                "COS(RADIANS(o.$longitude_value) - RADIANS(?)) + "
-                "SIN(RADIANS(o.$latitude_value)) * SIN(RADIANS(?)))) AS distance"
+                "POWER(SIN(RADIANS(o.$longitude_value - ?) / 2), 2)))) AS distance"
             )
-            params += [c.lat, c.lon, c.lat]
+            params += [c.lat, c.lat, c.lon]
 
         # FROM ----------------------------------
-        q += " FROM @Event AS e, @PublicObject AS pe, @Origin AS o, @PublicObject AS po"
+        q += " FROM @Event AS e"
+        if ro.updatedAfter:
+            q += (
+                " LEFT JOIN @PublicObject AS pum"
+                " ON pum.$publicID = e.$preferredMagnitudeID"
+                " LEFT JOIN @Magnitude AS um ON um._oid = pum._oid"
+                " LEFT JOIN @PublicObject AS puf"
+                " ON puf.$publicID = e.$preferredFocalMechanismID"
+                " LEFT JOIN @FocalMechanism AS uf ON uf._oid = puf._oid"
+            )
+        q += ", @PublicObject AS pe, @Origin AS o, @PublicObject AS po"
         if reqMag:
             q += ", @Magnitude AS m"
             if not reqMagType:
@@ -891,7 +951,7 @@ class FDSNEvent(BaseResource):
             typeNames = [datamodel.EEventTypeNames.name(x) for x in types]
             etqIn = f"e.$type IN ({_PH(typeNames)})"
             if allowNull:
-                etqNull = "e.$type is NULL"
+                etqNull = "e.$type IS NULL"
                 if types:
                     q += f" AND ({etqNull} OR {etqIn})"
                     params += typeNames
@@ -908,13 +968,12 @@ class FDSNEvent(BaseResource):
 
             typeNames = [datamodel.EEventTypeNames.name(x) for x in types]
             etqNotIn = f"e.$type NOT IN ({_PH(typeNames)})"
-            if allowNull:
-                etqNull = "e.$type is NULL"
-                if types:
-                    q += f" AND ({etqNull} OR {etqNotIn})"
-                    params += typeNames
-                else:
-                    q += f" AND {etqNull}"
+            if not types:
+                # only 'unknown' is blacklisted
+                q += " AND e.$type IS NOT NULL"
+            elif allowNull:
+                q += f" AND (e.$type IS NULL OR {etqNotIn})"
+                params += typeNames
             else:
                 q += f" AND {etqNotIn}"
                 params += typeNames
@@ -1009,21 +1068,24 @@ class FDSNEvent(BaseResource):
                 q += " AND o.$depth_value <= ?"
                 params.append(ro.depth.max)
 
-        # updated after
+        # updated after: the event, its preferred origin, preferred magnitude or
+        # preferred focal mechanism was created or modified after the given time
         if ro.updatedAfter:
             t = _time(ro.updatedAfter)
             ms = ro.updatedAfter.microseconds()
 
+            def _after(alias):
+                cond = []
+                for col in ("creationtime", "modificationtime"):
+                    c = f"{alias}.$creationinfo_{col}"
+                    cond.append(f"{c} > ? OR ({c} = ? AND {c}_ms > ?)")
+                    params.extend([t, t, ms])
+                return " OR ".join(cond)
+
             q += (
-                " AND ("
-                "(o.$creationinfo_creationtime > ? "
-                "OR (o.$creationinfo_creationtime = ? "
-                "AND o.$creationinfo_creationtime_ms > ?)) "
-                "OR (o.$creationinfo_modificationtime > ? "
-                "OR (o.$creationinfo_modificationtime = ? "
-                "AND o.$creationinfo_modificationtime_ms > ?)))"
+                f" AND ({_after('e')} OR {_after('o')}"
+                f" OR {_after('um')} OR {_after('uf')})"
             )
-            params += [t, t, ms, t, t, ms]
 
         # magnitude information filter
         if reqMag:

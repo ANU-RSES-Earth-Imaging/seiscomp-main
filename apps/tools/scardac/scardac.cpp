@@ -232,6 +232,12 @@ void Worker::processExtent(DataExtent *extent, bool foundInDB) {
 	Collector::DataChunks chunks;
 	_collector->collectChunks(chunks, _extent->waveformID());
 
+	// an aborted collection is incomplete and must not be synchronized
+	if ( _collector->aborted() ) {
+		SEISCOMP_INFO("[%i] %s: Chunk collection aborted", _id, _sid);
+		return;
+	}
+
 	if ( chunks.empty() ) {
 		SEISCOMP_INFO("[%i] %s: Found no data chunks", _id, _sid);
 	}
@@ -330,10 +336,8 @@ void Worker::processExtent(DataExtent *extent, bool foundInDB) {
 			continue;
 		}
 
-		p.mtime = _collector->chunkMTime(chunkPath);
-		if ( !p.mtime ) {
-			p.mtime = scanStart;
-		}
+		auto mtime = _collector->chunkMTime(chunkPath);
+		p.mtime = mtime ? *mtime : scanStart;
 
 		// time window restriction
 		if ( _app->_startTime && p.window.endTime() <= *_app->_startTime ) {
@@ -860,7 +864,17 @@ bool Worker::readChunkSegments(Segments &segments, const std::string &chunk,
 	uint32_t qualityChanges = 0;
 	double availability = 0; // in seconds
 
-	while ( rec->next() && !_app->_exitRequested ) {
+	while ( !_app->_exitRequested ) {
+		try {
+			if ( !rec->next() ) {
+				break;
+			}
+		}
+		catch ( CollectorException &e ) {
+			SEISCOMP_WARNING("[%i] %s: %s", _id, _sid, e.what());
+			return false;
+		}
+
 		// assert valid sampling rate
 		if ( rec->sampleRate() <= 0 ) {
 			++records;
@@ -940,8 +954,13 @@ bool Worker::readChunkSegments(Segments &segments, const std::string &chunk,
 		//		               (it->endTime() - it->startTime()).length());
 	}
 
-	if ( !records ) {
-		SEISCOMP_WARNING("[%i] %s: Found no data in chunk: %s ", _id, _sid, chunk);
+	// iterator may have stopped in the middle of the chunk
+	if ( _collector->aborted() ) {
+		return false;
+	}
+
+	if ( !segment ) {
+		SEISCOMP_WARNING("[%i] %s: Found no valid data in chunk: %s", _id, _sid, chunk);
 		return false;
 	}
 
@@ -956,19 +975,17 @@ bool Worker::readChunkSegments(Segments &segments, const std::string &chunk,
 	// check segments for duplicated start time, keep segment with largest
 	// time window
 	uint32_t dropped = 0;
-	auto seg = segments.begin();
-	auto last = seg++;
-	while ( seg != segments.end() ) {
-		if ( (*seg)->start() != (*last)->start() ) {
-			++seg;
-			++last;
+	for ( size_t i = 1; i < segments.size(); ) {
+		if ( segments[i]->start() != segments[i - 1]->start() ) {
+			++i;
 			continue;
 		}
 
 		SEISCOMP_DEBUG("[%i] %s: Dropping segment with duplicated start "
 		               "time: %s",
-		               _id, _sid, (*seg)->start().iso());
-		segments.erase((*seg)->end() > (*last)->end() ? last : seg);
+		               _id, _sid, segments[i]->start().iso());
+		segments.erase(segments.begin()
+		               + (segments[i]->end() > segments[i - 1]->end() ? i - 1 : i));
 		++dropped;
 	}
 
@@ -1599,6 +1616,18 @@ bool SCARDAC::validateParameters() {
 
 
 // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+void SCARDAC::exit(int returnCode) {
+	Client::Application::exit(returnCode);
+
+	// wake up workers blocked in pop() and the producer blocked in push()
+	_workQueue.close();
+}
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
+
+
+
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 bool SCARDAC::run() {
 	if ( !_testData.empty() ) {
 		return generateTestData();
@@ -1610,10 +1639,21 @@ bool SCARDAC::run() {
 	}
 
 	if ( _threads > 1 && !strncmp("sqlite", databaseType().c_str(), 6) ) {
-		SEISCOMP_ERROR("Thread count set to %i, but database type '%s' "
-		               "supports only one simultaneous connection",
-		               _threads, databaseType());
-		return false;
+		// SQLite allows concurrent connections but serializes writers. Without
+		// a busy timeout the second concurrent write fails immediately.
+		if ( databaseURI().find("busy_timeout") == string::npos ) {
+			SEISCOMP_ERROR("Thread count set to %i but the SQLite connection "
+			               "defines no busy timeout. Concurrent writes would "
+			               "fail with 'database is locked'. Append "
+			               "'?busy_timeout=10000&journal=WAL' to the database "
+			               "URI or set threads to 1.",
+			                _threads);
+			return false;
+		}
+
+		SEISCOMP_WARNING("Thread count set to %i on a SQLite database, write "
+		                 "access is serialized by the database backend",
+		                 _threads);
 	}
 
 	// print configuration
@@ -1666,8 +1706,11 @@ bool SCARDAC::run() {
 	    (_endTime ? _endTime->iso() : string("-")), cfgInclude, cfgExclude, cfgMtime);
 
 	// create collector
-	_collector = Collector::Open(_archive.c_str());
+	_collector = Collector::Open(_archive.c_str(), &_exitRequested);
 	if ( !_collector ) {
+		if ( _exitRequested ) {
+			return false;
+		}
 		SEISCOMP_ERROR("Could not create data availability collector from "
 		               "URL: %s",
 		               _archive);
@@ -1690,6 +1733,10 @@ bool SCARDAC::run() {
 	if ( _wfidFile.empty() ) {
 		SEISCOMP_INFO("Scanning archive for waveform stream IDs");
 		_collector->collectWaveformIDs(wids);
+		if ( _exitRequested ) {
+			SEISCOMP_INFO("Scanning archive for waveform stream IDs aborted");
+			return false;
+		}
 	}
 	else if ( !readWFIDFile(wids, _wfidFile) ) {
 		return false;
@@ -1759,13 +1806,19 @@ bool SCARDAC::run() {
 
 	// add extents to work queue, push may block if queue size is exceeded
 	for ( auto &it : extentMap ) {
-		_workQueue.push(WorkQueueItem(it.second, true));
+		if ( _exitRequested || !_workQueue.push(WorkQueueItem(it.second, true)) ) {
+			break;
+		}
 	}
 
 	// search for new streams and create new extents
 	size_t oldSize = extentMap.size();
 	SEISCOMP_INFO("Processing new streams");
 	for ( const auto &wid : wids ) {
+		if ( _exitRequested ) {
+			break;
+		}
+
 		if ( extentMap.find(wid.first) != extentMap.end() ) {
 			continue;
 		}
@@ -1774,7 +1827,9 @@ bool SCARDAC::run() {
 		extent->setWaveformID(wid.second);
 		_dataAvailability->add(extent);
 		extentMap[wid.first] = extent;
-		_workQueue.push(WorkQueueItem(extent, false));
+		if ( !_workQueue.push(WorkQueueItem(extent, false)) ) {
+			break;
+		}
 	}
 	SEISCOMP_INFO("Found %zu new streams in archive", extentMap.size() - oldSize);
 
@@ -1804,6 +1859,7 @@ void SCARDAC::done() {
 
 	if ( _collector ) {
 		_collector->reset();
+		_collector = nullptr;
 	}
 
 	if ( _dataAvailability ) {
@@ -1834,9 +1890,23 @@ void SCARDAC::setTimeWindow(Collector *collector) {
 
 // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 void SCARDAC::processExtents(int threadID) {
+	// both flags are thread local, disable them for the worker as well
+	PublicObject::SetRegistrationEnabled(false);
+	Notifier::Disable();
+
+	// Holds the per-thread collector instance when more than one thread is used
+	// and the collector is not maked as thread safe.
+	CollectorPtr threadCollector;
 	auto *collector = _collector.get();
 	if ( threadID > 1 && !_collector->threadSafe() ) {
-		collector = Collector::Open(_archive.c_str());
+		threadCollector = Collector::Open(_archive.c_str());
+		if ( !threadCollector ) {
+			SEISCOMP_ERROR("[%i] Could not create thread specific collector from "
+			               "source: %s", threadID, _archive);
+			return;
+		}
+
+		collector = threadCollector.get();
 		setTimeWindow(collector);
 	}
 	Worker worker(this, threadID, collector);
