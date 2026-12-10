@@ -3,7 +3,7 @@
 	<module name="scardac" category="Acquisition">
 		<description>Waveform archive data availability collector.</description>
 		<configuration>
-			<parameter name="archive" type="directory" default="@SEISCOMP_ROOT@/var/lib/archive" options="read">
+			<parameter name="archive" type="directory" default="@ROOTDIR@/var/lib/archive" options="read">
 				<description>
 				The URL to the waveform archive where all data is stored.
 
